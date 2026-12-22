@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "TrainFramework"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.6,<2.8",
+    "torchaudio>=2.6,<2.8",
+    "soundfile==0.12.1",
+    "accelerate>=1.4,<2",
+    "omegaconf>=2.3,<3",
+    "pillow>=9.1",
+    "numpy>=1.24",
+    "safetensors",
+]
+
+[project.optional-dependencies]
+train = ["tensorboard"]
+auk = ["transformers>=4.52,<5", "qwen-omni-utils>=0.0.9", "x_transformers>=1.31.14"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["trainframework*", "pkgaudio*", "pkgimage*", "pkgllm*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"pkgaudio.models.auk.vae.modules.commons" = ["assets/*.npz"]

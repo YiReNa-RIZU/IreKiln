@@ -1,0 +1,36 @@
+# すべての実験に共通の学習パラメータ（trainframework/engine/base.py の TrainConfig）。
+# 継承の流れ: configs/base.yaml -> configs/<モダリティ>/base.yaml -> configs/<モダリティ>/exp/*.yaml -> コマンドライン
+
+train:
+  # 最適化
+  learning_rate: 1.0e-4
+  num_train_epochs: 100
+  batch_size: 4
+  validation_batch_size: 4
+  gradient_accumulation_steps: 1
+  max_grad_norm: 1.0
+  optimizer: "adamw"
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  weight_decay: 0.0
+  warmup_steps: 100
+  lr_scheduler_type: "linear"
+  # EMA
+  use_ema: true
+  ema_decay: 0.999
+  ema_update_every_steps: 1
+  ema_update_after_step: 0
+  ema_power: 0.0
+  ema_device: null
+  # 保存 / ログ / 検証
+  save_checkpoint_every_steps: 5000
+  save_last_every_steps: 1000
+  save_full_state_dict: false
+  log_every_steps: 50
+  validate_every_steps: 1000
+  validation_timesteps: []
+  # その他
+  num_workers: 4
+  seed: 42
+  find_unused_parameters: false
+  max_train_steps: 0

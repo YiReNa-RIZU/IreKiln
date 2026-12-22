@@ -1,0 +1,7 @@
+# 音声の実験に共通: データのパス。sample_rate はデータセットの config_cls 側にある。
+_base_: ../base.yaml
+
+script:
+  train_jsonl: "data/audio/train.jsonl"
+  val_jsonl: null
+  init_checkpoint: null

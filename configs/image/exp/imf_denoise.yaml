@@ -1,0 +1,36 @@
+# 画像復元: RGB ピクセル空間での条件付き iMF（既定は 1 ステップ推理）。
+_base_: ../base.yaml
+
+script:
+  output_dir: "outputs/image_imf"
+  # 入口（ImageTrainArgs）
+  dataset_type: "PairedImageDataset"
+  model_type: "ImageDenoiser"
+
+transform:
+  type: ImageDenoisePipeline
+  crop_height: 128
+  crop_width: 128
+  horizontal_flip_prob: 0.5
+
+model:
+  gradient_checkpointing: false
+
+backbone:
+  hidden_channels: 48
+  num_layers: 6
+  kernel_size: 3
+
+flow:
+  type: "imf"
+  # iMF
+  time_mean: -0.4
+  time_std: 1.0
+  fm_ratio: 0.5
+  velocity_loss_weight: 1.0
+  loss_reduction: "mean"
+  adaptive_loss_power: 1.0
+  adaptive_loss_eps: 0.01
+  max_guidance_scale: 1.0
+  guidance_sampling_beta: 1.0
+  condition_drop_prob: 0.0

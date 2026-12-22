@@ -1,0 +1,39 @@
+# 音声強調: Rectified Flow（既定は Euler 16 ステップ）。データとネットワークは iMF 版と同じ。
+_base_: ../base.yaml
+
+script:
+  output_dir: "outputs/audio_rf"
+  # 入口（AudioTrainArgs）
+  dataset_type: "PairedAudioDataset"
+  model_type: "AudioDenoiser"
+
+train:
+  # 検証
+  validation_timesteps: [0.1, 0.5, 0.9]
+
+dataset:
+  # データ（PairedAudioDatasetConfig）
+  sample_rate: 24000
+  max_length_offset_samples: 0
+  max_batch_seconds: 0.0
+  max_batch_size: 8
+
+transform:
+  type: AudioDenoisePipeline
+  segment_seconds: 1.0
+  gain_db_range: 0.0
+
+model:
+  gradient_checkpointing: false
+  n_fft: 512
+  win_length: 480
+  hop_length: 120
+
+backbone:
+  hidden_channels: 32
+  num_layers: 4
+  kernel_size: 3
+
+flow:
+  type: "rf"
+  time_distribution: "uniform"

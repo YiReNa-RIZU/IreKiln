@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+outputs/
+.ruff_cache/
+
+.idea/
+*.iml
+
+.claude/
+CLAUDE.local.md
+.grok/
+.cursor/

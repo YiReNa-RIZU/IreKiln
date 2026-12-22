@@ -1,0 +1,7 @@
+# 画像の実験に共通: データのパス。
+_base_: ../base.yaml
+
+script:
+  train_jsonl: "data/image/train.jsonl"
+  val_jsonl: null
+  init_checkpoint: null

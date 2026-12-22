@@ -1,0 +1,54 @@
+# MeanFlowSE の入力表現とネットワーク構成を参考にした iMF 音声強調。損失はこのプロジェクトの iMF を使う。
+_base_: ../base.yaml
+
+script:
+  dataset_type: DirectoryPairedAudioDataset
+  model_type: AudioDenoiser
+  train_jsonl: null
+  train_dir: data/audio/offline/train
+  val_dir: null
+  output_dir: outputs/audio_imf_se
+
+dataset:
+  sample_rate: 16000
+  input_keyword: _input_
+  gt_keyword: _gt_
+
+transform:
+  segment_seconds: 2.04  # 32640 samples、center=True で 256 STFT frames
+  gain_db_range: 0.0
+
+model:
+  gradient_checkpointing: false
+  n_fft: 510
+  win_length: 510
+  hop_length: 128
+  stft_normalized: false
+  normalize_by_source_peak: true
+  spec_factor: 0.15
+  spec_abs_exponent: 0.5
+
+backbone:
+  type: AudioSpectrogramUNet
+  base_channels: 64
+  channel_multipliers: [1, 1, 2, 2, 2]
+  num_res_blocks: 2
+  dropout: 0.0
+  fourier_scale: 16.0
+
+flow:
+  type: imf
+
+train:
+  optimizer: adam
+  learning_rate: 1.0e-4
+  num_train_epochs: 150
+  batch_size: 2
+  validation_batch_size: 2
+  num_workers: 8
+  max_grad_norm: 1.0
+  ema_decay: 0.999
+  warmup_steps: 0
+  lr_scheduler_type: constant
+  log_every_steps: 10
+  validation_timesteps: []

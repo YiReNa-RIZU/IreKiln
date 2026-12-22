@@ -1,0 +1,45 @@
+# 音声強調: 複素 STFT 上の条件付き iMF（既定は 1 ステップ推理）。
+_base_: ../base.yaml
+
+script:
+  output_dir: "outputs/audio_imf"
+  # 入口（AudioTrainArgs）
+  dataset_type: "PairedAudioDataset"
+  model_type: "AudioDenoiser"
+
+dataset:
+  # データ（PairedAudioDatasetConfig）
+  sample_rate: 24000
+  max_length_offset_samples: 0
+  max_batch_seconds: 0.0
+  max_batch_size: 8
+
+transform:
+  type: AudioDenoisePipeline
+  segment_seconds: 1.0
+  gain_db_range: 0.0
+
+model:
+  gradient_checkpointing: false
+  n_fft: 512
+  win_length: 480
+  hop_length: 120
+
+backbone:
+  hidden_channels: 32
+  num_layers: 4
+  kernel_size: 3
+
+flow:
+  type: "imf"
+  # iMF
+  time_mean: -0.4
+  time_std: 1.0
+  fm_ratio: 0.5
+  velocity_loss_weight: 1.0
+  loss_reduction: "mean"
+  adaptive_loss_power: 1.0
+  adaptive_loss_eps: 0.01
+  max_guidance_scale: 1.0  # >1 で可変 CFG を学習する。そのとき 0 < condition_drop_prob < 1 も必要
+  guidance_sampling_beta: 1.0
+  condition_drop_prob: 0.0
