@@ -1,5 +1,11 @@
-# すべての実験に共通の学習パラメータ（trainframework/engine/base.py の TrainConfig）。
+# すべての実験に共通の既定値。タスクの YAML では、変えたいキーだけを上書きする。
 # 継承の流れ: configs/base.yaml -> configs/<モダリティ>/base.yaml -> configs/<モダリティ>/exp/*.yaml -> コマンドライン
+# ここの値は実験が実際に使う既定値。TrainConfig のコード既定値と違うのは
+# batch_size / validation_batch_size（コードは 8）と warmup_steps（コードは 500）。
+
+script:
+  init_checkpoint: null  # 新規学習で読み込むベース重み。LoRA では必須
+  init_adapter: null  # 新しい LoRA 学習を、保存済みアダプタから始めるときだけ指定
 
 train:
   # 最適化
@@ -8,30 +14,50 @@ train:
   batch_size: 4
   validation_batch_size: 4
   gradient_accumulation_steps: 1
-  zero_stage: 0  # 0: 通常学習 / DDP、1 / 2: DeepSpeed ZeRO（学習用 GPU が 2 枚以上必要）
-  max_grad_norm: 1.0
-  optimizer: "adamw"
+  max_grad_norm: 1.0  # 0 で勾配クリップを無効化
+  optimizer: "adamw"  # adam / adamw / adamw8bit。ZeRO では adam / adamw のみ
   adam_beta1: 0.9
   adam_beta2: 0.999
   weight_decay: 0.0
   warmup_steps: 100
-  lr_scheduler_type: "linear"
-  # EMA
-  use_ema: true
-  ema_on_cpu: false  # false: 元の可視 GPU の先頭を EMA 専用に確保（CUDA GPU が 2 枚以上必要）
+  lr_scheduler_type: "linear"  # linear / cosine / constant
+
+  # 分散: 0 は通常学習 / DDP。1 は ZeRO-1（オプティマイザ状態を分割）、2 は ZeRO-2（勾配も分割）
+  # ZeRO は単一ノード、学習用 CUDA GPU 2 枚以上、MIXED_PRECISION=no または bf16、deepspeed のインストールが必要
+  # fp16、adamw8bit、CPU、単一 GPU、複数ノード、ZeRO-3、offload には非対応
+  # GPU EMA は 1 枚を占有するので、可視 GPU が 2 枚なら ema_on_cpu: true も指定する
+  zero_stage: 0
+
+  # EMA。Flow / diffusion モデルだけが対象。LoRA ではアダプタだけを追跡する
+  use_ema: false
+  ema_on_cpu: false  # false: scripts/train.sh が可視 GPU の 1 枚を EMA 専用にする（CUDA GPU が 2 枚以上必要）
+  ema_device: null  # 旧設定。cpu または cpu:0 は ema_on_cpu: true と同じ。新規設定では ema_on_cpu を使う
   ema_decay: 0.999
   ema_update_every_steps: 1
-  ema_update_after_step: 0
-  ema_power: 0.0
-  # 保存 / ログ / 検証
-  save_checkpoint_every_steps: 5000
-  save_last_every_steps: 1000
-  save_full_state_dict: false
+  ema_update_after_step: 0  # この step までは減衰せず、現在の重みをコピーする
+  ema_power: 0.0  # >0 のとき減衰率を 0 から ema_decay まで上げる。ema-pytorch の既定は 2/3
+
+  # 保存 / ログ / 検証。間隔 0 はその処理をしない
+  save_checkpoint_every_steps: 5000  # step_N.pt。推論と init_checkpoint 用で、ZeRO の再開には使えない
+  save_last_every_steps: 1000  # last.pt。同じ output_dir での再開に使う
+  save_full_state_dict: false  # true で凍結重みも保存。LoRA ではベース重みファイルなしで再開・推論できる
   log_every_steps: 50
   validate_every_steps: 1000
-  validation_timesteps: []
+  validation_timesteps: [ ]  # 空でなければ、これらの t ごとに検証損失を計算する
+
   # その他
   num_workers: 4
   seed: 42
-  find_unused_parameters: false
-  max_train_steps: 0
+  find_unused_parameters: false  # DDP のみ。ZeRO では無視される
+  max_train_steps: 0  # >0 ならこの step で停止。学習率は num_train_epochs で計算したまま
+
+model:
+  # LoRA。既定は無効。有効時はベースを凍結し、アダプタだけを学習する
+  # 有効にする例:
+  #   use_lora: true
+  #   lora_rank: 8
+  #   lora_alpha: 8.0
+  # あわせて script.init_checkpoint にベース重みを指定する。別タスクのアダプタから始めるなら script.init_adapter も指定する
+  use_lora: false
+  lora_rank: 8
+  lora_alpha: 8.0
