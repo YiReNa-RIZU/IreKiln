@@ -7,15 +7,21 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
-from accelerate import Accelerator
+from accelerate import Accelerator, DistributedType
 from accelerate.utils import set_seed
 from torch import nn
 from torch.utils.data import Dataset
 
+from trainframework.core.base_model import BaseModel
 from trainframework.engine.base import BaseEngine, TrainConfig
+from trainframework.engine.checkpoint import CheckpointManager
+from trainframework.engine.ema import EMA_CUDA_INDEX, ParamEMA, resolve_ema_device
+from trainframework.engine.zero import broadcast_buffers, training_autocast
 
 
 def config(**kwargs):
@@ -31,6 +37,7 @@ def config(**kwargs):
         validate_every_steps=1,
         save_checkpoint_every_steps=0,
         save_last_every_steps=0,
+        ema_on_cpu=True,
     )
     return TrainConfig(**(defaults | kwargs))
 
@@ -49,6 +56,7 @@ class StochasticData(Dataset):
 
 class StochasticModel(nn.Module):
     checkpoint_exclude_prefixes = ("vae.",)
+    supports_ema = True
 
     def __init__(self):
         super().__init__()
@@ -147,6 +155,8 @@ class CollatedData(Dataset):
 
 
 class WeightedModel(nn.Module):
+    supports_ema = True
+
     def __init__(self):
         super().__init__()
         self.weight = nn.Parameter(torch.tensor(1.0))
@@ -201,6 +211,297 @@ def ddp_worker(path):
 
 
 class EngineTest(unittest.TestCase):
+    def test_zero_accumulation_tail_and_skipped_updates(self):
+        class FakeEngine(nn.Module):
+            def __init__(self, module, optimizer):
+                super().__init__()
+                self.module, self.optimizer = module, optimizer
+                self.events = []
+                self.steps = 0
+
+            def set_gradient_accumulation_boundary(self, boundary):
+                self.events.append(("boundary", boundary))
+
+            def forward(self, batch):
+                self.events.append(("forward", batch.item()))
+                return self.module(batch)
+
+            def backward(self, loss):
+                self.events.append(("backward", loss.item()))
+                (loss / 2).backward()
+
+            def step(self):
+                self.events.append(("step",))
+                self.steps += 1
+                if self.was_step_applied():
+                    self.optimizer.step()
+                self.optimizer.zero_grad(set_to_none=True)
+
+            def was_step_applied(self):
+                return self.steps > 1
+
+        train_config = config(
+            zero_stage=2,
+            num_train_epochs=1,
+            max_grad_norm=1.0,
+            lr_scheduler_type="constant",
+        )
+        accelerator = Accelerator(cpu=True, gradient_accumulation_steps=2)
+        model = WeightedModel()
+        train = CollatedData([2, 3, 7], [[0], [1], [2]])
+        with tempfile.TemporaryDirectory() as out:
+            engine = SGDRecordingEngine(
+                accelerator, model, train, None, train_config, out
+            )
+            optimizer = engine.build_optimizer(model.parameters())
+            engine.model = FakeEngine(model, optimizer)
+            engine.scheduler = engine.build_lr_scheduler(optimizer, 2)
+            engine.ema = ParamEMA(model, decay=0)
+            loaders = engine._prepare_dataloaders()
+            with (
+                patch.object(engine, "save_checkpoint") as save,
+                patch.multiple(
+                    accelerator,
+                    backward=Mock(),
+                    no_sync=Mock(),
+                    autocast=Mock(),
+                    clip_grad_norm_=Mock(),
+                ),
+            ):
+                engine._run_training_loop(
+                    model, list(model.parameters()), *loaders, 2, 0, 0, 0
+                )
+                save.assert_called_once_with(1, (1, 0, 3), "last.pt")
+                for method in ("backward", "no_sync", "autocast", "clip_grad_norm_"):
+                    getattr(accelerator, method).assert_not_called()
+        self.assertEqual(
+            engine.model.events,
+            [
+                ("boundary", False),
+                ("forward", 2),
+                ("backward", 2),
+                ("boundary", True),
+                ("forward", 3),
+                ("backward", 3),
+                ("step",),
+                ("boundary", True),
+                ("forward", 7),
+                ("backward", 14),
+                ("step",),
+            ],
+        )
+        self.assertEqual(engine.scheduler.last_epoch, 1)
+        self.assertEqual(engine.ema.step, 1)
+        torch.testing.assert_close(engine.ema.shadow["weight"], torch.tensor(0.3))
+        self.assertEqual(
+            engine.logs, [("train", {"loss": 7.0, "extra": 7.0, "lr": 0.1}, 1)]
+        )
+
+    def test_zero_broadcast_includes_nested_and_nonpersistent_buffers(self):
+        model = StochasticModel()
+        model.register_buffer("strided", torch.zeros(2, 3).T)
+
+        def fake_broadcast(tensor, *, src):
+            self.assertEqual(src, 0)
+            self.assertTrue(tensor.is_contiguous())
+            tensor.fill_(5)
+
+        with patch(
+            "torch.distributed.broadcast", side_effect=fake_broadcast
+        ) as broadcast:
+            broadcast_buffers(model)
+        self.assertEqual(broadcast.call_count, len(list(model.buffers())))
+        for value in (model.temporary, model.strided, model.vae.running_mean):
+            torch.testing.assert_close(value, torch.full_like(value, 5))
+
+    def test_zero_validation_uses_torch_autocast_for_bf16(self):
+        torch_autocast = {"enabled": True}
+        accelerator = SimpleNamespace(
+            distributed_type=DistributedType.DEEPSPEED,
+            mixed_precision="no",
+            autocast=Mock(),
+            state=SimpleNamespace(
+                deepspeed_plugin=SimpleNamespace(
+                    deepspeed_config={"torch_autocast": torch_autocast}
+                )
+            ),
+        )
+        with patch("torch.autocast") as autocast:
+            self.assertIs(training_autocast(accelerator), autocast.return_value)
+            autocast.assert_called_once_with(device_type="cuda", dtype=torch.bfloat16)
+        accelerator.autocast.assert_not_called()
+        torch_autocast["enabled"] = False
+        self.assertIs(training_autocast(accelerator), accelerator.autocast.return_value)
+
+    def test_zero_checkpoint_format_and_atomic_shard_replacement(self):
+        accelerator = Accelerator(cpu=True)
+        train_config = config(zero_stage=1)
+        model = WeightedModel()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+        fake = Mock()
+
+        def save_shards(directory, *, tag, save_latest, exclude_frozen_parameters):
+            self.assertFalse(save_latest)
+            self.assertTrue(exclude_frozen_parameters)
+            folder = Path(directory) / tag
+            folder.mkdir(parents=True)
+            (folder / "mp_rank_00_model_states.pt").write_bytes(b"model")
+            (folder / "zero_pp_rank_0_mp_rank_00_optim_states.pt").write_bytes(b"optimizer")
+            return True
+
+        def load_shards(
+            directory, *, tag, load_module_strict, load_lr_scheduler_states
+        ):
+            self.assertFalse(load_module_strict)
+            self.assertFalse(load_lr_scheduler_states)
+            self.assertEqual(model.weight.item(), 1)
+            optimizer.param_groups[0]["lr"] = 10
+            return Path(directory) / tag, {}
+
+        fake.save_checkpoint.side_effect = save_shards
+        fake.load_checkpoint.side_effect = load_shards
+        with tempfile.TemporaryDirectory() as out:
+            manager = CheckpointManager(accelerator, out, train_config, {})
+
+            def save(name="last.pt"):
+                manager.save(
+                    model,
+                    optimizer,
+                    scheduler,
+                    None,
+                    1,
+                    (0, 2, 3),
+                    name,
+                    deepspeed_engine=fake,
+                )
+
+            save("step_1.pt")
+            fake.save_checkpoint.assert_not_called()
+            snapshot = torch.load(Path(out) / "step_1.pt", weights_only=True)
+            self.assertNotIn("optimizer", snapshot)
+            with self.assertRaisesRegex(ValueError, "step_N.pt"):
+                manager.resume(
+                    model, optimizer, scheduler, 3, snapshot, deepspeed_engine=fake
+                )
+            save()
+            initial = load_last(out)
+            self.assertNotIn("optimizer", initial)
+            first = Path(out) / "deepspeed_last" / initial["deepspeed_tag"]
+            fake.save_checkpoint.side_effect = OSError("shard failure")
+            with self.assertRaisesRegex(OSError, "shard failure"):
+                save()
+            self.assertEqual(load_last(out)["deepspeed_tag"], first.name)
+            fake.save_checkpoint.side_effect = save_shards
+            with (
+                patch(
+                    "trainframework.engine.checkpoint.os.replace",
+                    side_effect=OSError("replace failure"),
+                ),
+                self.assertRaisesRegex(OSError, "replace failure"),
+            ):
+                save()
+            self.assertEqual(load_last(out)["deepspeed_tag"], first.name)
+            self.assertTrue(first.is_dir())
+            self.assertEqual(list(first.parent.iterdir()), [first])
+            ddp = CheckpointManager(accelerator, out, config(), {})
+            with self.assertRaisesRegex(ValueError, "zero_stage mismatch"):
+                ddp.resume(model, optimizer, scheduler, 3, initial)
+            with self.assertRaisesRegex(ValueError, "zero_stage mismatch"):
+                manager.resume(
+                    model,
+                    optimizer,
+                    scheduler,
+                    3,
+                    {k: v for k, v in initial.items() if k != "zero_stage"},
+                )
+            manager = CheckpointManager(accelerator, out, train_config, {})
+            with torch.no_grad():
+                model.weight.zero_()
+            fake.load_checkpoint.side_effect = None
+            fake.load_checkpoint.return_value = (None, None)
+            with self.assertRaisesRegex(RuntimeError, "読み込めません"):
+                manager.resume(model, optimizer, scheduler, 3, deepspeed_engine=fake)
+            fake.load_checkpoint.side_effect = load_shards
+            step, _, _, _, _ = manager.resume(
+                model, optimizer, scheduler, 3, deepspeed_engine=fake
+            )
+            self.assertEqual(step, 1)
+            self.assertEqual(
+                optimizer.param_groups[0]["lr"], scheduler.get_last_lr()[0]
+            )
+            save()
+            self.assertFalse(first.exists())
+            last = load_last(out)
+            shard = (
+                Path(out)
+                / "deepspeed_last"
+                / last["deepspeed_tag"]
+                / "zero_pp_rank_0_mp_rank_00_optim_states.pt"
+            )
+            shard.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "空です"):
+                manager.resume(model, optimizer, scheduler, 3, deepspeed_engine=fake)
+            shard.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "optim_states"):
+                manager.resume(model, optimizer, scheduler, 3, deepspeed_engine=fake)
+
+    def test_next_token_base_does_not_allocate_or_save_ema(self):
+        class NextToken(BaseModel):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.tensor(1.0))
+
+            def forward(self, batch):
+                return {"loss": (self.weight * batch).square().mean()}
+
+        with (
+            tempfile.TemporaryDirectory() as out,
+            patch("trainframework.engine.base.ParamEMA") as ema,
+        ):
+            engine = fit(out, config(ema_on_cpu=False), model=NextToken())
+            ema.assert_not_called()
+            self.assertIsNone(engine.ema)
+            self.assertIsNone(load_last(out)["ema"])
+
+    def test_gpu_ema_reservation(self):
+        with (
+            patch.dict(
+                "os.environ", {EMA_CUDA_INDEX: "3", "WORLD_SIZE": "3"}, clear=True
+            ),
+            patch("torch.cuda.device_count", return_value=4),
+        ):
+            self.assertEqual(
+                resolve_ema_device(TrainConfig(), StochasticModel),
+                torch.device("cuda", 3),
+            )
+            for rank in range(3):
+                accelerator = SimpleNamespace(
+                    device=torch.device(f"cuda:{rank}"),
+                    num_processes=3,
+                    local_process_index=rank,
+                )
+                self.assertEqual(
+                    resolve_ema_device(TrainConfig(), StochasticModel, accelerator),
+                    torch.device("cuda", 3),
+                )
+            accelerator.device = torch.device("cuda:0")
+            with self.assertRaisesRegex(RuntimeError, "rank"):
+                resolve_ema_device(TrainConfig(), StochasticModel, accelerator)
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("torch.cuda.device_count") as cuda_count,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "dedicated CUDA"):
+                resolve_ema_device(TrainConfig(), StochasticModel)
+            self.assertEqual(resolve_ema_device(config(), StochasticModel).type, "cpu")
+            self.assertEqual(
+                resolve_ema_device(TrainConfig(ema_device="cpu:0"), StochasticModel).type,
+                "cpu",
+            )
+            self.assertIsNone(resolve_ema_device(TrainConfig(), BaseModel))
+            cuda_count.assert_not_called()
+
     def test_cpu_resume_matches_uninterrupted_and_isolates_validation_rng(self):
         train_config = config(validation_timesteps=[0.25, 0.75])
         with (

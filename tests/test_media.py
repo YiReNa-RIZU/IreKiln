@@ -91,13 +91,20 @@ class FakeFlux(nn.Module):
         super().__init__()
         self.checkpoint_activations = checkpoint_activations
         self.checkpoint_every_n_layers = checkpoint_every_n_layers
+        self.projection = nn.Linear(2, 2, bias=False)
+        nn.init.eye_(self.projection.weight)
 
     def forward(self, x, ref, **kwargs):
-        return (
+        condition = (
             ref.mean(1, keepdim=True).expand_as(x)
             if ref.size(1)
             else torch.zeros_like(x)
         )
+        if self.checkpoint_activations and self.training:
+            return torch.utils.checkpoint.checkpoint(
+                self.projection, condition, use_reentrant=False
+            )
+        return self.projection(condition)
 
 
 class MediaTest(unittest.TestCase):
@@ -246,7 +253,7 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(batch["tasks"], ["generate"])
         self.assertEqual(batch["ref_audio_lengths"].tolist(), [0])
 
-    def make_model(self, hop=4, **settings):
+    def make_model(self, hop=4, *, external_vae=False, **settings):
         flux = ModuleType("pkgaudio.models.auk.flux2_edit")
         flux.Flux2Edit = FakeFlux
         with patch.dict(sys.modules, {flux.__name__: flux}):
@@ -260,7 +267,7 @@ class MediaTest(unittest.TestCase):
                 ),
                 text_encoder=FakeTextEncoder(),
                 processor=FakeProcessor(),
-                vae=FakeVAE(),
+                vae=None if external_vae else FakeVAE(),
             )
 
     def test_auk_gradient_checkpointing_settings_reach_flux(self):
@@ -272,6 +279,85 @@ class MediaTest(unittest.TestCase):
         ).transformer
         self.assertFalse(overridden.checkpoint_activations)
         self.assertEqual(overridden.checkpoint_every_n_layers, 2)
+
+    def test_auk_lora_only_adapts_flux_with_activation_checkpointing(self):
+        base = self.make_model()
+        path = self.root / "auk_base.pt"
+        torch.save(
+            {
+                "ema_model_state_dict": {
+                    f"ema_model.{name}": value
+                    for name, value in base.state_dict().items()
+                    if not name.startswith(base.checkpoint_exclude_prefixes)
+                },
+            },
+            path,
+        )
+        model = self.make_model(use_lora=True, lora_rank=1)
+        model.initialize_lora(path)
+        x, ref = torch.randn(1, 3, 2), torch.randn(1, 2, 2)
+        expected = base.transformer(x, ref)
+        output = model.transformer(x, ref)
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+        output.square().sum().backward()
+        self.assertEqual(
+            model.lora_adapter_keys(),
+            {
+                "transformer.projection.lora_down.weight",
+                "transformer.projection.lora_up.weight",
+            },
+        )
+        self.assertGreater(
+            model.transformer.projection.lora_up.weight.grad.abs().sum().item(), 0
+        )
+        for name, parameter in model.named_parameters():
+            self.assertEqual(parameter.requires_grad, name in model.lora_adapter_keys())
+            self.assertEqual(parameter.grad is not None, parameter.requires_grad)
+        torch.testing.assert_close(model.text_encoder.anchor, base.text_encoder.anchor)
+        torch.testing.assert_close(model.vae.bias, base.vae.bias)
+        self.assertFalse(model.text_encoder.training)
+        self.assertFalse(model.vae.training)
+
+    def test_auk_lora_requires_external_vae_parameters_or_checkpoint_coverage(self):
+        class ExternalVAE(FakeVAE):
+            def __init__(self, config):
+                super().__init__()
+                self.weight = nn.Parameter(torch.rand(()))
+
+        path = self.root / "auk_base.pt"
+        with (
+            patch("pkgaudio.models.auk.vae.BigVGANFlowVAE", ExternalVAE),
+            patch(
+                "pkgaudio.models.auk.vae.load_file", return_value={"bias": torch.zeros(())}
+            ),
+            self.assertLogs("pkgaudio.models.auk.vae", level="WARNING") as logs,
+        ):
+            ordinary = self.make_model(external_vae=True)
+            self.assertFalse(ordinary.vae.weight.requires_grad)
+            state = ordinary.state_dict()
+            state["vae.weight"] = torch.tensor(7.0)
+            torch.save(
+                {name: value for name, value in state.items() if name != "vae.weight"},
+                path,
+            )
+            model = self.make_model(external_vae=True, use_lora=True)
+            with self.assertRaisesRegex(RuntimeError, r"missing.*vae\.weight"):
+                model.initialize_lora(path)
+
+            torch.save(state, path)
+            model.initialize_lora(path)
+            torch.testing.assert_close(model.vae.weight, state["vae.weight"])
+            full = {
+                "lora": model.lora_checkpoint_metadata(),
+                "save_full_state_dict": True,
+                "model": model.state_dict(),
+            }
+            path.unlink()
+            restored = self.make_model(external_vae=True, use_lora=True)
+            restored.prepare_lora_checkpoint(full)
+            restored.apply_lora_checkpoint(full)
+            torch.testing.assert_close(restored.vae.weight, state["vae.weight"])
+        self.assertIn("不足 ['weight']", logs.output[0])
 
     def test_auk_infer_contract_and_checkpoint_loading(self):
         self.assertIs(MODELS.get("AuKModel"), AuKModel)

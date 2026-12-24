@@ -8,6 +8,7 @@ train:
   batch_size: 4
   validation_batch_size: 4
   gradient_accumulation_steps: 1
+  zero_stage: 0  # 0: 通常学習 / DDP、1 / 2: DeepSpeed ZeRO（学習用 GPU が 2 枚以上必要）
   max_grad_norm: 1.0
   optimizer: "adamw"
   adam_beta1: 0.9
@@ -17,11 +18,11 @@ train:
   lr_scheduler_type: "linear"
   # EMA
   use_ema: true
+  ema_on_cpu: false  # false: 元の可視 GPU の先頭を EMA 専用に確保（CUDA GPU が 2 枚以上必要）
   ema_decay: 0.999
   ema_update_every_steps: 1
   ema_update_after_step: 0
   ema_power: 0.0
-  ema_device: null
   # 保存 / ログ / 検証
   save_checkpoint_every_steps: 5000
   save_last_every_steps: 1000

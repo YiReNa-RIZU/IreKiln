@@ -1,7 +1,10 @@
+import os
+import subprocess
 import tempfile
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest.mock import patch
 
 from pkgaudio import infer as audio_infer
 from pkgaudio import train as audio_train
@@ -9,8 +12,10 @@ from pkgimage import infer as image_infer
 from pkgimage import train as image_train
 from trainframework.core.config import ConfigParser
 from trainframework.engine.base import TrainConfig
+from trainframework.engine.ema import EMA_CUDA_INDEX
 from trainframework.engine.inference import parse_inference_config
 from trainframework.engine.train import parse_training_config
+from trainframework.engine.zero import build_deepspeed_plugin
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,6 +55,97 @@ class ConfigTest(unittest.TestCase):
         return ConfigParser(
             {"train": TrainConfig, "dataset": Data, "model": Model}, argv
         )
+
+    def test_zero_stage_config_and_resume(self):
+        baseline = self.parse("--exp_config", self.yaml("train: {batch_size: 4}"))
+        self.assertEqual(baseline.groups["train"].zero_stage, 0)
+        enabled = self.parse("--zero_stage", "2")
+        enabled.save(self.root)
+        restored = self.parse("--exp_config", str(self.root / "resolved_config.yaml"))
+        self.assertEqual(restored.groups["train"].zero_stage, 2)
+        with self.assertRaisesRegex(ValueError, "train.zero_stage"):
+            enabled.validate_resume_config(baseline)
+        for stage in (-1, 3, 1.5, True):
+            with (
+                self.subTest(stage=stage),
+                self.assertRaisesRegex(ValueError, "zero_stage"),
+            ):
+                TrainConfig(zero_stage=stage)
+        with self.assertRaisesRegex(ValueError, "adamw8bit"):
+            TrainConfig(zero_stage=1, optimizer="adamw8bit")
+
+    def test_zero_plugin_requirements_and_settings_without_deepspeed(self):
+        self.assertIsNone(build_deepspeed_plugin(TrainConfig()))
+        train = TrainConfig(
+            zero_stage=2, batch_size=5, gradient_accumulation_steps=3, max_grad_norm=0
+        )
+        with (
+            patch.dict(os.environ, {"WORLD_SIZE": "2"}, clear=True),
+            patch("torch.cuda.is_available", return_value=True) as cuda,
+            patch("torch.cuda.device_count", return_value=2) as devices,
+            patch(
+                "torch.cuda.get_device_capability", return_value=(8, 0)
+            ) as capability,
+            patch("torch.version.hip", None),
+            patch("accelerate.utils.is_deepspeed_available", return_value=False) as ds,
+        ):
+            with (
+                patch.dict(os.environ, {"ACCELERATE_MIXED_PRECISION": "fp16"}),
+                self.assertRaisesRegex(ValueError, "fp16"),
+            ):
+                build_deepspeed_plugin(train)
+            cuda.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "CPU"):
+                build_deepspeed_plugin(train)
+            cuda.return_value = True
+            with (
+                patch.dict(os.environ, {"ACCELERATE_USE_CPU": "true"}),
+                self.assertRaisesRegex(RuntimeError, "CPU"),
+            ):
+                build_deepspeed_plugin(train)
+            with (
+                patch.dict(os.environ, {"WORLD_SIZE": "1"}),
+                self.assertRaisesRegex(RuntimeError, "--ema_on_cpu true"),
+            ):
+                build_deepspeed_plugin(train)
+            devices.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "GPU"):
+                build_deepspeed_plugin(train)
+            devices.return_value = 2
+            with (
+                patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "1"}),
+                self.assertRaisesRegex(RuntimeError, "単一ノード"),
+            ):
+                build_deepspeed_plugin(train)
+            with self.assertRaisesRegex(ImportError, "DeepSpeed"):
+                build_deepspeed_plugin(train)
+            ds.return_value = True
+            capability.return_value = (7, 0)
+            with (
+                patch.dict(os.environ, {"ACCELERATE_MIXED_PRECISION": "bf16"}),
+                self.assertRaisesRegex(ValueError, "MIXED_PRECISION=no"),
+            ):
+                build_deepspeed_plugin(train)
+            capability.return_value = (8, 0)
+            for precision in ("no", "bf16"):
+                with (
+                    self.subTest(precision=precision),
+                    patch.dict(os.environ, {"ACCELERATE_MIXED_PRECISION": precision}),
+                ):
+                    settings = build_deepspeed_plugin(train).deepspeed_config
+                    self.assertEqual(settings["train_micro_batch_size_per_gpu"], 5)
+                    self.assertEqual(settings["gradient_accumulation_steps"], 3)
+                    self.assertEqual(settings["gradient_clipping"], 0)
+                    self.assertFalse(settings["fp16"]["enabled"])
+                    self.assertFalse(settings["bf16"]["enabled"])
+                    self.assertEqual(
+                        settings["torch_autocast"]["enabled"], precision == "bf16"
+                    )
+                    self.assertEqual(
+                        settings["torch_autocast"]["lower_precision_safe_modules"], []
+                    )
+                    self.assertEqual(settings["zero_optimization"]["stage"], 2)
+                    self.assertFalse(settings["zero_optimization"]["overlap_comm"])
 
     def test_same_names_are_independent_in_yaml_cli_and_snapshot(self):
         path = self.yaml(
@@ -184,6 +280,137 @@ class ConfigTest(unittest.TestCase):
                         ),
                         (13, False, 2),
                     )
+
+    def test_launcher_uses_inherited_config_overlay_and_cli(self):
+        self.yaml("train: {use_ema: false}", "parent.yaml")
+        exp = self.yaml("_base_: parent.yaml")
+        overlay = self.yaml("train: {use_ema: true, ema_on_cpu: true}", "overlay.yaml")
+        env_file = self.root / "env.sh"
+        env_file.write_text(
+            'accelerate() { printf "%s\\n" "$CUDA_VISIBLE_DEVICES" '
+            f'"${{{EMA_CUDA_INDEX}-}}" "${{ACCELERATE_TORCH_DEVICE-}}" '
+            '"$ACCELERATE_USE_CPU" "$@"; }\n'
+        )
+        env = os.environ | {
+            "ENV_FILE": str(env_file),
+            "PYTHONPATH": str(ROOT / "src"),
+            "CUDA_VISIBLE_DEVICES": "9,6,7,4",
+            "NUM_GPUS": "4",
+            "MIXED_PRECISION": "bf16",
+            "EXP2": overlay,
+            "ACCELERATE_USE_CPU": "true",
+            "ACCELERATE_TORCH_DEVICE": "cuda:1",
+            EMA_CUDA_INDEX: "99",
+        }
+        for overrides, devices, workers, ema_index in (
+            (["--ema_on_cpu=false"], "6,7,4,9", "3", "3"),
+            ([], "9,6,7,4", "4", ""),
+            (["--ema_on_cpu=false", "--use_ema=false"], "9,6,7,4", "4", ""),
+        ):
+            with self.subTest(overrides=overrides):
+                result = subprocess.run(
+                    ["bash", "scripts/train.sh", "audio", exp, *overrides],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    check=False,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.splitlines(),
+                    [
+                        devices,
+                        ema_index,
+                        "",
+                        "false",
+                        "launch",
+                        "--num_processes",
+                        workers,
+                        "--num_machines",
+                        "1",
+                        "--multi_gpu",
+                        "--gpu_ids",
+                        "all",
+                        "--mixed_precision",
+                        "bf16",
+                        "-m",
+                        "pkgaudio.train",
+                        "--exp_config",
+                        exp,
+                        "--exp_config",
+                        overlay,
+                        *overrides,
+                    ],
+                )
+
+    def test_lora_settings_and_cpu_ema_survive_snapshot(self):
+        baseline = parse_training_config(audio_train.AudioTrainArgs, [])
+        self.assertFalse(baseline.groups["model"].use_lora)
+        self.assertTrue(baseline.groups["train"].use_ema)
+        self.assertFalse(baseline.groups["train"].ema_on_cpu)
+        legacy = self.yaml("train: {ema_device: cpu}", "legacy.yaml")
+        self.assertTrue(
+            parse_training_config(audio_train.AudioTrainArgs, ["--exp_config", legacy])
+            .groups["train"]
+            .ema_on_cpu
+        )
+        legacy_indexed = self.yaml("train: {ema_device: 'cpu:0'}", "legacy-indexed.yaml")
+        self.assertTrue(
+            parse_training_config(
+                audio_train.AudioTrainArgs, ["--exp_config", legacy_indexed]
+            ).groups["train"].ema_on_cpu
+        )
+        self.assertFalse(
+            parse_training_config(
+                audio_train.AudioTrainArgs,
+                [
+                    "--exp_config",
+                    legacy,
+                    "--ema_on_cpu=false",
+                ],
+            )
+            .groups["train"]
+            .ema_on_cpu
+        )
+        parsed = parse_training_config(
+            audio_train.AudioTrainArgs,
+            [
+                "--use_lora",
+                "--lora_rank",
+                "3",
+                "--lora_alpha",
+                "6",
+                "--ema_on_cpu",
+                "true",
+                "--init_checkpoint",
+                "base.pt",
+                "--init_adapter",
+                "adapter.pt",
+            ],
+        )
+        parsed.save(self.root)
+        saved = ["--exp_config", str(self.root / "resolved_config.yaml")]
+        restored = parse_training_config(audio_train.AudioTrainArgs, saved)
+        self.assertEqual(restored.to_dict(), parsed.to_dict())
+        inferred = parse_inference_config(
+            audio_infer.AudioInferenceArgs,
+            saved
+            + [
+                "--checkpoint_path",
+                "x",
+                "--input",
+                "y",
+                "--inference_output_dir",
+                "z",
+            ],
+        )
+        self.assertEqual(inferred.groups["model"], parsed.groups["model"])
+        with self.assertRaisesRegex(ValueError, "model.lora_alpha"):
+            parse_training_config(
+                audio_train.AudioTrainArgs, saved + ["--lora_alpha", "7"]
+            ).validate_resume_config(parsed)
 
     def test_gradient_checkpointing_config_and_inheritance(self):
         for modality, train_args_cls in [

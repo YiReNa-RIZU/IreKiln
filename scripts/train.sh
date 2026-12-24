@@ -25,8 +25,43 @@ EXP=${1:?"使い方: bash scripts/train.sh [audio|image] <exp.yaml> [--key value
 shift
 EXP_ARGS=(--exp_config "$EXP")
 if [[ -n "${EXP2:-}" ]]; then EXP_ARGS+=(--exp_config "$EXP2"); fi
-MULTI_GPU=
-if ((NUM_GPUS > 1)); then MULTI_GPU=--multi_gpu; fi
+GPU_EMA=$(python - "$modality" "${EXP_ARGS[@]}" "$@" <<'PY'
+import sys
+from contextlib import redirect_stdout
+from importlib import import_module
 
-accelerate launch --num_processes "$NUM_GPUS" --num_machines 1 ${MULTI_GPU:+$MULTI_GPU} --mixed_precision "$MIXED_PRECISION" \
+from trainframework.engine.ema import ema_enabled, ema_on_cpu
+from trainframework.engine.train import parse_training_config
+
+modality = sys.argv[1]
+with redirect_stdout(sys.stderr):
+    entry = import_module(f"pkg{modality}.train")
+    config = parse_training_config(getattr(entry, f"{modality.title()}TrainArgs"), sys.argv[2:])
+train = config.groups["train"]
+print(int(ema_enabled(train, config.component_classes["model"]) and not ema_on_cpu(train)))
+PY
+)
+if [[ -z "$GPU_EMA" ]]; then exit 0; fi
+
+unset TRAINFRAMEWORK_EMA_CUDA_INDEX ACCELERATE_TORCH_DEVICE
+if ((GPU_EMA)); then
+	IFS=, read -r -a visible_devices <<< "$CUDA_VISIBLE_DEVICES"
+	ema_index=$((${#visible_devices[@]} - 1))
+	if ((ema_index < 1)); then
+		printf 'GPU EMA には 2 枚以上の CUDA GPU が必要です。--ema_on_cpu true または --use_ema false を指定してください。\n' >&2
+		exit 1
+	fi
+	# Accelerate は先頭から rank を割り当てるため、EMA 専用 GPU を末尾へ移す。
+	export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES#*,},${visible_devices[0]}"
+	export TRAINFRAMEWORK_EMA_CUDA_INDEX=$ema_index ACCELERATE_USE_CPU=false
+	if ((NUM_GPUS > ema_index)); then NUM_GPUS=$ema_index; fi
+fi
+
+MULTI_GPU=
+if ((NUM_GPUS > 1)); then
+	MULTI_GPU=--multi_gpu
+	export ACCELERATE_USE_CPU=false
+fi
+
+accelerate launch --num_processes "$NUM_GPUS" --num_machines 1 ${MULTI_GPU:+$MULTI_GPU} --gpu_ids all --mixed_precision "$MIXED_PRECISION" \
 	-m "pkg${modality}.train" "${EXP_ARGS[@]}" "$@"

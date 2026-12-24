@@ -14,3 +14,6 @@ outputs/
 CLAUDE.local.md
 .grok/
 .cursor/
+/.workflow/
+AGENTS.md
+CLAUDE.md

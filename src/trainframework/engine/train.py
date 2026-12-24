@@ -4,7 +4,7 @@ import hashlib
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from accelerate import Accelerator
@@ -13,6 +13,8 @@ from accelerate.utils import DistributedDataParallelKwargs, set_seed
 from ..core.config import ConfigParser
 from ..core.registry import DATASETS, MODELS
 from .base import TrainConfig
+from .ema import resolve_ema_device
+from .zero import build_deepspeed_plugin, training_precision
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,10 @@ class BaseTrainArgs:
     output_dir: str
     val_jsonl: str | None = None
     init_checkpoint: str | None = None
+    init_adapter: str | None = field(
+        default=None,
+        metadata={"help": "Initialize a new LoRA run from raw adapter weights"},
+    )
 
     def get_dataset_paths(self, dataset_cls):
         if not self.train_jsonl:
@@ -63,12 +69,16 @@ def run_training(script_args_cls, engine_cls, argv=None):
         config_parser.groups["dataset"],
         config_parser.groups["model"],
     )
+    model_cls = config_parser.component_classes["model"]
+    deepspeed_plugin = build_deepspeed_plugin(train_config)
+    resolve_ema_device(train_config, model_cls)
     ddp = DistributedDataParallelKwargs(
         find_unused_parameters=train_config.find_unused_parameters
     )
     accelerator = Accelerator(
         gradient_accumulation_steps=train_config.gradient_accumulation_steps,
         kwargs_handlers=[ddp],
+        deepspeed_plugin=deepspeed_plugin,
     )
     set_seed(train_config.seed, device_specific=True)
     output_dir = Path(script_args.output_dir)
@@ -83,7 +93,6 @@ def run_training(script_args_cls, engine_cls, argv=None):
             parse_training_config(script_args_cls, ["--exp_config", str(resolved)])
         )
 
-    model_cls = config_parser.component_classes["model"]
     if (
         model_cls.sample_rate
         and getattr(dataset_config, "sample_rate", None) != model_cls.sample_rate
@@ -102,8 +111,13 @@ def run_training(script_args_cls, engine_cls, argv=None):
         raise ValueError(
             f"{script_args.model_type} does not support the configured validation_timesteps; set train.validation_timesteps: []"
         )
-    if script_args.init_checkpoint and not resuming:
-        model.load_pretrained(script_args.init_checkpoint)
+    if not resuming:
+        if model.lora_enabled:
+            model.initialize_lora(script_args.init_checkpoint, script_args.init_adapter)
+        elif script_args.init_adapter:
+            raise ValueError("--init_adapter requires --use_lora true")
+        elif script_args.init_checkpoint:
+            model.load_pretrained(script_args.init_checkpoint)
 
     collator = model.build_collator() if hasattr(model, "build_collator") else None
 
@@ -137,12 +151,14 @@ def run_training(script_args_cls, engine_cls, argv=None):
         launch = os.environ.get("TRAIN_LAUNCH_SCRIPT")
         if launch and os.path.isfile(launch):
             shutil.copy2(launch, output_dir / "launch.sh")
+    if accelerator.is_main_process:
         logger.info(
-            "Train %d | validation %d | processes %d | precision %s",
+            "学習 %d | 検証 %d | プロセス数 %d | 精度 %s | zero_stage %d",
             len(train_dataset),
             len(validation_dataset) if validation_dataset else 0,
             accelerator.num_processes,
-            accelerator.mixed_precision,
+            training_precision(accelerator),
+            train_config.zero_stage,
         )
     accelerator.wait_for_everyone()
     engine = engine_cls(

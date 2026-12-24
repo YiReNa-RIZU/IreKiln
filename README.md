@@ -109,7 +109,21 @@ MIXED_PRECISION=bf16 bash scripts/train.sh configs/audio/exp/auk_finetune.yaml -
 - 再開には `resolved_config.yaml` と現行形式の `last.pt` が必要です。再開時は学習用 JSONL の内容、seed、batch の並びなどを照合し、各 rank の乱数状態も復元します。複数 worker の先読みや外部データの変更を含む完全な再現は保証しません。既定では学習可能なパラメータと永続 buffer を保存し、`--save_full_state_dict true` で凍結した重みも含めます。
 - `--max_train_steps N` は N ステップ目で学習を止めます。学習率カーブは引き続き `num_train_epochs` に基づいて計算されます。
 - `validation_timesteps` を設定すると、検証はそれぞれの固定 t で損失を計算します（RF と AuK の設定ではデフォルトで有効）。検証のたびに最初の検証データから 1 サンプルを生成し、`output_dir/samples/` に保存すると同時に TensorBoard にも書き込みます。
-- EMA はデフォルトでモデルと同じデバイスに置かれます（fp32）。メモリが足りないときは `--ema_device cpu` や `--ema_device cuda:4` で移せます。
+- Flow / diffusion の EMA は fp32 で、既定では `scripts/train.sh` が元の `CUDA_VISIBLE_DEVICES` の先頭の GPU を EMA 専用に確保します。学習 rank は残りの GPU に割り当てられ、`NUM_GPUS` でその上限を指定できます。単一 GPU または CPU で学習する場合は `--ema_on_cpu true` または `--use_ema false` を指定します。CPU EMA を選ぶと可視 GPU をすべて学習に使えます。
+- LoRA は既定で無効です。`--use_lora true --lora_rank 8 --lora_alpha 8 --init_checkpoint BASE` でベースを読み込み、アダプタだけを学習・EMA の対象にします。別タスクからアダプタを初期化するには、新しい `output_dir` で `--init_adapter ADAPTER` を追加します。アダプタのみの state dict（PyTorch / safetensors）または LoRA 学習 checkpoint の raw アダプタを使えます。アダプタと学習状態だけを保存した checkpoint から初期化する場合は、記録されたベース重みのフィンガープリントが `BASE` から復元した重みと一致する必要があります。
+- LoRA の既定の checkpoint はアダプタと学習状態を保存します。再開・推論には記録された同一のベース重みが必要です。ベースを移動した場合、推論では `--lora_base_checkpoint PATH` で指定できます。`--save_full_state_dict true` の LoRA checkpoint からの再開・推論では、元の `init_checkpoint` ファイルを省略できます。AuK のモデル構築には引き続き [Qwen・processor・VAE の外部ファイル](docs/auk.md#学習) が必要です。
+
+### DeepSpeed ZeRO（オプション）
+
+```bash
+pip install '.[deepspeed]'
+MIXED_PRECISION=bf16 bash scripts/train.sh configs/audio/exp/rf_denoise.yaml \
+  --zero_stage 2 --ema_on_cpu true
+```
+
+`--zero_stage 0`（既定）は通常学習 / DDP、`1` はオプティマイザ状態、`2` はさらに勾配を分割します。ZeRO は単一ノード、学習用 CUDA GPU 2 枚以上、`MIXED_PRECISION=no` または `bf16`、`adam` / `adamw` に対応します。`bf16` は対応 GPU で使用してください。2 GPU 環境で EMA を使う場合は `--ema_on_cpu true` を指定します。fp16、adamw8bit、CPU、単一 GPU、複数ノード、ZeRO-3、offload には対応しません。
+
+ZeRO の再開には `resolved_config.yaml`、`last.pt` と、そこから参照される `deepspeed_last/<tag>/` が必要です。再開時は ZeRO のステージと学習 GPU 数を変更できません。推論と新規学習の `--init_checkpoint` には `last.pt` / `step_N.pt` を引き続き使えます。`step_N.pt` に再開用の分片はありません。
 
 ## 推論
 
@@ -132,7 +146,7 @@ bash scripts/infer.sh audio outputs/auk_finetune data/auk/test.jsonl outputs/auk
 PYTHONPATH=src OMP_NUM_THREADS=1 python -m unittest discover -s tests -v
 
 CUDA_VISIBLE_DEVICES=0 CACHE_ROOT=/tmp/cache bash scripts/train.sh configs/audio/exp/imf_denoise.yaml \
-  --batch_size 2 --num_workers 0 --hidden_channels 4 --num_layers 1 --fm_ratio 0 \
+  --ema_on_cpu true --batch_size 2 --num_workers 0 --hidden_channels 4 --num_layers 1 --fm_ratio 0 \
   --max_train_steps 2 --log_every_steps 1 --output_dir outputs/smoke_audio
 ```
 

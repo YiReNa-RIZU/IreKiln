@@ -1,6 +1,53 @@
 """学習パラメータの EMA。"""
 
+import os
+
 import torch
+
+from ..core.config import legacy_ema_uses_cpu
+
+
+EMA_CUDA_INDEX = "TRAINFRAMEWORK_EMA_CUDA_INDEX"
+_GPU_EMA_HELP = "Use scripts/train.sh with at least two visible CUDA GPUs, --ema_on_cpu true, or --use_ema false."
+
+
+def ema_enabled(config, model):
+    return config.use_ema and getattr(model, "supports_ema", False)
+
+
+def ema_on_cpu(config):
+    return config.ema_on_cpu or legacy_ema_uses_cpu(config.ema_device)
+
+
+def resolve_ema_device(config, model, accelerator=None):
+    if not ema_enabled(config, model):
+        return None
+    if ema_on_cpu(config):
+        return torch.device("cpu")
+    ordinal = os.environ.get(EMA_CUDA_INDEX, "")
+    if not ordinal.isdecimal():
+        raise RuntimeError(f"GPU EMA requires a dedicated CUDA device. {_GPU_EMA_HELP}")
+    index = int(ordinal)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if not 1 <= world_size <= index or torch.cuda.device_count() != index + 1:
+        raise RuntimeError(f"Invalid dedicated CUDA device for EMA. {_GPU_EMA_HELP}")
+    if accelerator is not None:
+        device = accelerator.device
+        local_rank = accelerator.local_process_index
+        device_index = device.index
+        if device.type == "cuda" and device_index is None:
+            device_index = torch.cuda.current_device()
+        if (
+            device.type != "cuda"
+            or accelerator.num_processes != world_size
+            or not 0 <= local_rank < world_size
+            or device_index != local_rank
+        ):
+            raise RuntimeError(
+                f"学習 rank {local_rank} のデバイス {device} が割り当てと一致しません。"
+                f" {_GPU_EMA_HELP}"
+            )
+    return torch.device("cuda", index)
 
 
 class ParamEMA:
@@ -58,6 +105,9 @@ class ParamEMA:
     def load_state_dict(self, state, step):
         if set(self.shadow) != set(state):
             raise KeyError("EMA のキーが現在の学習パラメータと一致しません")
+        for name, shadow in self.shadow.items():
+            if shadow.shape != state[name].shape:
+                raise ValueError(f"EMA tensor shape mismatch for {name}")
         for name, shadow in self.shadow.items():
             shadow.copy_(state[name])
         self.step = step

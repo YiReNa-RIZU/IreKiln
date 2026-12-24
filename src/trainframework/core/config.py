@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -14,6 +15,10 @@ from typing import get_args, get_origin, get_type_hints
 from omegaconf import OmegaConf
 
 from ..utils.file import save_atomic
+
+
+def legacy_ema_uses_cpu(device):
+    return device is not None and re.fullmatch(r"cpu(?::[0-9]+)?", device) is not None
 
 
 def _iter_config_layers(path, parents=()):
@@ -206,6 +211,7 @@ class _ConfigSchema:
                 values[path.split(".")[0]][config_field.name] = default
         # A parent can select a different implementation. Only inherit its shared fields.
         active_selectors = {}
+        ema_placement = None
         for source, yaml_config in config_layers:
             seen = set()
             entries = list(
@@ -232,7 +238,20 @@ class _ConfigSchema:
                 seen.add(path)
                 group_name, name = path.split(".")
                 values[group_name][name] = value
-        for path, value in self.parse_cli_args(argv).items():
+            if seen & {"train.ema_device", "train.ema_on_cpu"}:
+                ema_placement = (
+                    "train.ema_device"
+                    if "train.ema_on_cpu" not in seen
+                    else "train.ema_on_cpu"
+                )
+        cli_values = self.parse_cli_args(argv)
+        if cli_values.keys() & {"train.ema_device", "train.ema_on_cpu"}:
+            ema_placement = (
+                "train.ema_on_cpu"
+                if "train.ema_on_cpu" in cli_values
+                else "train.ema_device"
+            )
+        for path, value in cli_values.items():
             group_name, name = path.split(".")
             values[group_name][name] = value
 
@@ -268,6 +287,12 @@ class _ConfigSchema:
                 raise ValueError(f"{path} must be an integer")
             else:
                 group[config_field.name] = argument_spec["type"](item)
+        train = values.get("train", {})
+        if "ema_device" in train and "ema_on_cpu" in train:
+            # 旧設定の EMA 配置を新しいオプションに変換する。
+            legacy_device = train.pop("ema_device")
+            if ema_placement == "train.ema_device":
+                train["ema_on_cpu"] = legacy_ema_uses_cpu(legacy_device)
         return values
 
 
@@ -390,6 +415,7 @@ class ConfigParser:
                 "seed",
                 "batch_size",
                 "gradient_accumulation_steps",
+                "zero_stage",
                 "use_ema",
                 "ema_decay",
                 "ema_power",

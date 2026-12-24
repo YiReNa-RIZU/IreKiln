@@ -28,10 +28,10 @@
 3. `run_training()` 解析数据路径并创建 Accelerator，按 rank 设置随机种子。若已有 `last.pt`，先对比 `resolved_config.yaml`。构建模型并检查固定采样率和 `validation_timesteps`。只有新实验才会加载 `init_checkpoint`。
 4. 分别构建训练和验证的 Transform，再注入各自的 Dataset，必要时由模型的 `build_collator()` 提供独立组批器。训练入口计算数据源 SHA-256（默认读清单，目录型 Dataset 提供 `compute_source_hash()`）。新实验由主进程保存解析结果；用脚本启动时还备份 `launch.sh`。
 5. `BaseEngine.fit()` 创建优化器、DataLoader 和验证器，检查 batch 布局，用 `accelerator.prepare` 包装模型和优化器，构造 scheduler，恢复训练状态。主进程按配置维护 EMA 和 TensorBoard。
-6. `_run_training_loop()` 按 epoch 设置采样顺序，只跳过已消费的索引。每个 microbatch 移至设备，在 autocast 内执行 `output = model(batch)`，用 `output['loss']` 反传。累积窗口中间用 `no_sync`，最后同步、裁剪、更新并清梯度。尾部不足一个窗口时按实际 microbatch 数求平均。
+6. `_run_training_loop()` 按 epoch 设置采样顺序，只跳过已消费的索引。每个 microbatch 移至设备，在 autocast 内执行 `output = model(batch)`，用 `output['loss']` 反传。DDP 在累积窗口中间用 `no_sync`，最后同步、裁剪、更新并清梯度；ZeRO 在前向前显式设置累积边界，并在窗口末调用 DeepSpeed 引擎的 `step()`。尾部不足一个窗口时都按实际 microbatch 数求平均。
 7. 只有优化器成功更新后才推进 scheduler、全局 `step` 和 EMA。按间隔记录指标、验证、保存 `last.pt` / `step_N.pt`；正常结束也保存 `last.pt`。`max_train_steps` 是全局停止步数，不重新定义按 epoch 计算的学习率曲线。
 
-公共 Engine 只要求可反传的标量损失，不假设模型一定是 Flow。当前支持单进程和常规 CPU/GPU DDP；不支持 FSDP、DeepSpeed、流式 `IterableDataset` 和 Accelerate 的 dispatch/stateful loader。不要仅改启动参数就把普通 checkpoint 用于分片训练。
+公共 Engine 只要求可反传的标量损失，不假设模型一定是 Flow。支持单进程、常规 CPU/GPU DDP，以及 `train.zero_stage: 1` 或 `2` 启用的单机 CUDA ZeRO。ZeRO 至少需要两张训练卡，只支持 Adam/AdamW 和 `no` / `bf16`；bf16 使用 Torch autocast，保留 FP32 可训练权重和冻结模块原有的 dtype。DDP 的 `find_unused_parameters` 不适用于 ZeRO；未使用参数按零梯度处理，仍可能受权重衰减影响。不支持 FSDP、ZeRO-3、offload、流式 `IterableDataset` 和 Accelerate 的 dispatch/stateful loader。启动示例见 [README](../README.md#deepspeed-zeroオプション)。
 
 ## 3. 配置：继承顺序不变，重名按组消歧
 
@@ -230,11 +230,13 @@ class GainOnlyPipeline(Compose):
 
 ## 7. 验证、保存和推理
 
-**验证。** 需提供 `script.val_jsonl`，并设置 `train.validate_every_steps > 0`。`Evaluator` 按完整 batch 分给各 rank，不补重复样本。先同步 DDP buffer，再用解包模型验证，所以自定义钩子不能假设各 rank 调用次数一致。优先调用 `validation_step(batch, context)`，返回含标量 `loss` 的 Mapping；`context` 提供 `step, batch_index, seed, times, rank, world_size`。否则有 `validation_timesteps` 时调用 `compute_fixed_time_losses(batch, times, seed)`，每个时间返回一个标量；没有则执行普通 forward。验证用当前模型而非 EMA。主进程可对第一批调用 `generate_validation_samples`，交给模态 Engine 的 `save_samples`。验证后恢复训练模式和主进程/各 rank 的随机数状态。
+**验证。** 需提供 `script.val_jsonl`，并设置 `train.validate_every_steps > 0`。`Evaluator` 按完整 batch 分给各 rank，不补重复样本。先同步 DDP / ZeRO buffer，再用解包模型验证，所以自定义钩子不能假设各 rank 调用次数一致。ZeRO 也会在 `prepare` 后同步 buffer（DeepSpeed 只同步参数）。优先调用 `validation_step(batch, context)`，返回含标量 `loss` 的 Mapping；`context` 提供 `step, batch_index, seed, times, rank, world_size`。否则有 `validation_timesteps` 时调用 `compute_fixed_time_losses(batch, times, seed)`，每个时间返回一个标量；没有则执行普通 forward。验证用当前模型而非 EMA。主进程可对第一批调用 `generate_validation_samples`，交给模态 Engine 的 `save_samples`。验证后恢复训练模式和主进程/各 rank 的随机数状态。
 
 **恢复或初始化。** 相同 `output_dir` 有 `last.pt` 时自动续训，要求存在 `resolved_config.yaml`。检查模型、数据、训练清单、种子、批次布局、进程数、累积、优化器和学习率计划等；可以改变日志/保存间隔和 `max_train_steps`。要换数据或学习率做新实验，用**新目录**和 `--init_checkpoint <权重>`，不恢复优化器。
 
 `CheckpointManager` 原子保存模型、EMA（若有）、优化器、scheduler、scaler、步数、epoch、已消费 batch 和各 rank 的 Python / NumPy / Torch CPU / 当前 CUDA 随机状态。默认模型部分为可训练参数及持久 buffer；可用 `checkpoint_exclude_prefixes = ('vae.', 'text_encoder.')` 排除能从外部恢复的冻结模块，不可排除可训练参数。`--save_full_state_dict true` 包括冻结权重。续训需要当前版本的完整训练快照；缺少版本、各 rank 的 RNG 或必需的 buffer 时会报错。仅加载外部权重请使用 `init_checkpoint`。`num_workers=0` 的随机数据续训有精确对照测试；不能据此保证多 worker 预取、非确定性 GPU 算子或变化的媒体内容逐位重现。JSONL 数据源的摘要检查清单而非媒体内容；离线配对目录则检查配对文件名、大小和修改时间。
+
+ZeRO 的各 rank 先把优化器及 FP32 主权重写入 `deepspeed_last/<唯一 tag>/`，rank 0 再原子替换包含模型、EMA、scheduler、位置、各 rank RNG 和 tag 的 `last.pt`。旧分片只在替换成功后删除；写入中断不会损坏上一份可用的训练快照。续训要求同一 ZeRO 阶段和进程数；旧 DDP 快照缺少 `zero_stage` 时按 0 处理，不支持 DDP 与 ZeRO 的优化器状态互转。`step_N.pt` 不带优化器分片，和 `last.pt` 一样可供推理或初始化，但不能用于 ZeRO 续训。
 
 **推理。** `BaseModel.read_state` 读取 `.safetensors`、普通 state dict 或框架 `.pt`。需要适配外部字典时覆盖 `extract_state(checkpoint, use_ema)`，返回 `(state_dict, 来源描述)`，不要再次读取文件。`use_ema` 启用时以 EMA 覆盖对应模型参数，保留其余 buffer。
 
@@ -248,6 +250,9 @@ class GainOnlyPipeline(Compose):
 
 ```bash
 PYTHONPATH=src OMP_NUM_THREADS=1 python -m unittest discover -s tests -v
+
+# 需要 DeepSpeed 和两张 CUDA GPU；AuK 用例还需要 x_transformers（auk extra）
+PYTHONPATH=src OMP_NUM_THREADS=1 python -m unittest discover -s tests -p test_deepspeed.py -v
 
 # 单进程小模型；改成 --max_train_steps 4 再执行一次以验证恢复
 PYTHONPATH=src python -m pkgaudio.train \

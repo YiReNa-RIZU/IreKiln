@@ -73,6 +73,9 @@ MIXED_PRECISION=bf16 bash scripts/train.sh configs/audio/exp/auk_finetune.yaml \
 - デフォルトでは `ckpts/AuK/auk_base.safetensors` からファインチューニングします（`init_checkpoint`）。元実装の学習で保存された `model_*.pt` を指定することもでき、その場合は中の `ema_model_state_dict` を読みます。ゼロから学習する場合：`--init_checkpoint ""`。
 - GPU ごとの各 batch は、ターゲット音声の**合計時間**でまとめます（`max_batch_seconds: 54` = 元実装の `frames_threshold=2700` フレーム）。最大 `max_batch_size` 件です。
 - Qwen と VAE は凍結し、Flux2Edit と `layer_weights` / `layer_scale`（約 1.53B パラメータ）だけを学習します。既定ではモデル部分に学習可能なパラメータと永続 buffer を保存し、`vae.` と `text_encoder.` は除外します。`--save_full_state_dict true` で凍結部分も含められます。
+- `--use_lora true` を指定すると、`init_checkpoint` の読み込み後に Flux2Edit の Linear 層にアダプタを付け、アダプタだけを学習します。`--lora_rank` と `--lora_alpha` の既定値は 8 です。アダプタだけを保存した LoRA checkpoint では、再開・推論時に同じ `init_checkpoint`、Qwen、VAE の重みが必要です。
+- `--save_full_state_dict true` の LoRA checkpoint からの再開・推論では、元の `init_checkpoint` ファイルを省略できます。モデル構築には `text_encoder_path` の Qwen 重みと processor ファイル、および `vae_path` の重みファイルが引き続き必要です。外部 VAE ファイルに不足するパラメータは、LoRA のベース checkpoint がすべて補う必要があります。全量 LoRA checkpoint からの復元時は、checkpoint 内の VAE の状態で厳密に上書きします。
+- 既定の GPU EMA は元の可視 GPU の先頭を専用に確保します。単一 GPU では `--ema_on_cpu true` または `--use_ema false` を付けます。
 - V100：bf16 がなく、flash-attn もインストールできません。`MIXED_PRECISION=fp16 --text_dtype fp16`（または fp32）を使い、`attention_backend` は `torch` のままにします。メモリが足りないときは `max_batch_seconds` を小さくし、`--checkpoint_every_n_layers 1` で全層に checkpoint をかけます。
 - 登録名、データセット、モデル、optimizer とスケジュールを変更したあとは、同じ `output_dir` で学習を再開できません（理由付きでエラーになります）。
 

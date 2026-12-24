@@ -5,12 +5,13 @@ from dataclasses import dataclass, field
 import torch
 
 from ..core.base_model import BaseModel
+from ..core.lora import LoRAConfig
 from ..core.registry import BACKBONES, FLOWS
 from ..diffusion import broadcast_to_input
 
 
 @dataclass
-class DenoiserConfig:
+class DenoiserConfig(LoRAConfig):
     flow_type: str = "imf"
     backbone_type: str = "ConvField"
     gradient_checkpointing: bool = False
@@ -22,6 +23,7 @@ class DenoiserConfig:
         return component.config_cls
 
     def __post_init__(self):
+        super().__post_init__()
         for name, registry in (("flow", FLOWS), ("backbone", BACKBONES)):
             if getattr(self, name) is None:
                 component = registry.get(getattr(self, f"{name}_type"))
@@ -58,6 +60,7 @@ class DenoiserInferenceConfig:
 class FlowDenoiser(BaseModel):
     in_channels = None
     inference_config_cls = DenoiserInferenceConfig
+    supports_ema = True
 
     def __init__(self, config):
         super().__init__()
@@ -71,6 +74,9 @@ class FlowDenoiser(BaseModel):
         self.backbone = backbone_cls.build(config.backbone, self.in_channels, self.flow)
         if config.gradient_checkpointing:
             self.backbone.enable_gradient_checkpointing()
+
+    def lora_target(self):
+        return self.backbone
 
     @property
     def supports_fixed_time_validation(self):

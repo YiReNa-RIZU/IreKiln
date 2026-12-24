@@ -60,6 +60,7 @@ class BaseInferenceArgs:
     use_ema: bool = True
     overwrite: bool = False
     seed: int = 42
+    lora_base_checkpoint: str | None = None
 
 
 def parse_inference_config(script_args_cls, argv=None):
@@ -69,6 +70,19 @@ def parse_inference_config(script_args_cls, argv=None):
         components={"model_type": MODELS},
         inference=True,
     )
+
+
+def load_inference_weights(model, script_args):
+    if model.lora_enabled:
+        checkpoint = model.read_weights(script_args.checkpoint_path)
+        model.prepare_lora_checkpoint(
+            checkpoint, base_path=script_args.lora_base_checkpoint
+        )
+        model.apply_lora_checkpoint(checkpoint, use_ema=script_args.use_ema)
+    else:
+        model.load_pretrained(
+            script_args.checkpoint_path, use_ema=script_args.use_ema, strict=True
+        )
 
 
 def run_inference(script_args_cls, make_jobs, save_output, argv=None):
@@ -94,9 +108,7 @@ def run_inference(script_args_cls, make_jobs, save_output, argv=None):
         if not jobs:
             return
         model = model_cls(config=model_config)
-        model.load_pretrained(
-            script_args.checkpoint_path, use_ema=script_args.use_ema, strict=True
-        )
+        load_inference_weights(model, script_args)
         model.to(accelerator.device).eval()
 
         def run_job(key, item, output_path):

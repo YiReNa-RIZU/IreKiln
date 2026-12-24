@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from trainframework.core.base_model import BaseModel
+from trainframework.core.lora import LoRAConfig
 from trainframework.core.registry import MODELS
 from trainframework.diffusion import RectifiedFlow
 
@@ -38,7 +39,7 @@ def lengths_to_mask(lengths, length):
 
 
 @dataclass
-class AuKModelConfig:
+class AuKModelConfig(LoRAConfig):
     # 外部の重み
     text_encoder_path: str = "ckpts/Qwen2.5-Omni-3B"
     text_dtype: str = (
@@ -73,6 +74,7 @@ class AuKModelConfig:
     sample_sway: float = -1.0  # sway sampling の係数。0 は等分の時刻グリッド
 
     def __post_init__(self):
+        super().__post_init__()
         if self.text_dtype not in DTYPES or self.attention_backend not in (
             "torch",
             "flash_attn",
@@ -136,6 +138,7 @@ class AuKModel(BaseModel):
     inference_config_cls = AuKInferenceConfig
     input_format = "messages"
     supports_fixed_time_validation = True
+    supports_ema = True
     checkpoint_exclude_prefixes = ("vae.", "text_encoder.")
     sample_rate = 24000
 
@@ -203,6 +206,15 @@ class AuKModel(BaseModel):
 
     def build_collator(self):
         return AuKCollator(self.processor)
+
+    def lora_target(self):
+        return self.transformer
+
+    def _required_lora_base_keys(self, keys):
+        missing_vae = getattr(self.vae, "_missing_pretrained_parameters", ())
+        return super()._required_lora_base_keys(keys) | {
+            f"vae.{name}" for name in missing_vae
+        }
 
     def extract_state(self, checkpoint, use_ema=False):
         """AuK 形式では use_ema にかかわらず保存済みの EMA モデルを使う。"""

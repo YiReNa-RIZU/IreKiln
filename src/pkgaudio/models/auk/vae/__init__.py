@@ -22,6 +22,10 @@ def load_vae(path, latent_dim=64):
         logger.warning(
             f"VAE の重み {path} | 不足 {missing[:5]} | 余分 {unexpected[:5]}"
         )
+    if missing:
+        # LoRA のベース重みで補う必要のあるパラメータを記録する。
+        parameters = dict(vae.named_parameters(remove_duplicate=False))
+        vae._missing_pretrained_parameters = tuple(sorted(parameters.keys() & missing))
     return vae.eval()
 
 

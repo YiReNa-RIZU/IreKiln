@@ -15,20 +15,41 @@ import torch
 from accelerate import DistributedType
 from accelerate.data_loader import BatchSamplerShard
 from accelerate.utils import gather_object, send_to_device
+from torch._dynamo import OptimizedModule
+from torch.nn import DataParallel
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, IterableDataset
 
 from ..data.samplers import EpochRandomSampler, EvenRankBatchSampler
 from .checkpoint import (
     CheckpointManager,
     get_rng_state,
+    read_last_checkpoint,
     seed_random_generators,
     set_rng_state,
 )
-from .ema import ParamEMA
+from .ema import ParamEMA, resolve_ema_device
 from .evaluator import Evaluator, ValidationBatchSampler
 from .metrics import MetricAccumulator, extract_loss, resolve_metric_weight
+from .zero import broadcast_buffers
 
 logger = logging.getLogger(__name__)
+
+
+def _unwrap_training_model(model, *, deepspeed=False):
+    """学習用のラッパーを変更せず、元のパラメータ名を持つモデルを返す。"""
+    if deepspeed:
+        model = model.module
+    while isinstance(model, (OptimizedModule, DistributedDataParallel, DataParallel)):
+        model = model._orig_mod if isinstance(model, OptimizedModule) else model.module
+    return model
+
+
+def _check_compiled_children(model):
+    if any(isinstance(child, OptimizedModule) for child in model.modules()):
+        raise RuntimeError(
+            "LoRA / EMA ではサブモジュール単位の torch.compile に対応していません"
+        )
 
 
 @dataclass
@@ -45,7 +66,15 @@ class TrainConfig:
     weight_decay: float = 0.0
     warmup_steps: int = 500
     lr_scheduler_type: str = "linear"  # linear / cosine / constant
-    use_ema: bool = True
+    use_ema: bool = field(
+        default=True, metadata={"help": "Track EMA for flow/diffusion models"}
+    )
+    ema_on_cpu: bool = field(
+        default=False,
+        metadata={
+            "help": "Store EMA on CPU. GPU EMA reserves the first visible GPU and requires at least two CUDA GPUs."
+        },
+    )
     ema_decay: float = 0.999
     ema_update_every_steps: int = 1
     ema_update_after_step: int = 0
@@ -55,7 +84,12 @@ class TrainConfig:
             "help": ">0 のとき減衰率を 0 から ema_decay まで徐々に上げる（ema-pytorch の既定は 2/3）"
         },
     )
-    ema_device: str | None = None
+    ema_device: str | None = field(
+        default=None,
+        metadata={
+            "help": "旧設定。cpu または cpu:0 などで CPU EMA を有効にします。CUDA の配置は自動です。"
+        },
+    )
     save_checkpoint_every_steps: int = 5000
     save_last_every_steps: int = 1000
     save_full_state_dict: bool = False
@@ -69,8 +103,15 @@ class TrainConfig:
     seed: int = 42
     find_unused_parameters: bool = False
     max_train_steps: int = 0
+    zero_stage: int = 0
 
     def __post_init__(self):
+        if type(self.zero_stage) is not int or self.zero_stage not in (0, 1, 2):
+            raise ValueError("zero_stage は 0 / 1 / 2 のみです")
+        if self.zero_stage and self.optimizer not in ("adam", "adamw"):
+            raise ValueError(
+                f"ZeRO の optimizer は adam / adamw のみです: {self.optimizer}"
+            )
         if (
             min(
                 self.batch_size,
@@ -290,26 +331,37 @@ class BaseEngine:
         """検証サンプルを保存する。基底クラスでは何もしない。サブクラスがモダリティに合わせて実装する（wav / png）。"""
 
     def evaluate(self, global_step):
-        return self.evaluator.evaluate(self.model, global_step)
+        model = self.model
+        if isinstance(model, OptimizedModule) and isinstance(
+            model._orig_mod, DistributedDataParallel
+        ):
+            # 検証時の DDP buffer 同期に、コンパイル前の DDP を渡す。
+            model = model._orig_mod
+        return self.evaluator.evaluate(model, global_step)
 
     def save_checkpoint(self, global_step, checkpoint_position, name):
+        is_zero = self.train_config.zero_stage > 0
         self.checkpoints.save(
-            self.accelerator.unwrap_model(self.model),
+            _unwrap_training_model(self.model, deepspeed=is_zero),
             self.optimizer,
             self.scheduler,
             self.ema,
             global_step,
             checkpoint_position,
             name,
+            deepspeed_engine=self.model if is_zero else None,
         )
 
-    def resume_from_checkpoint(self, batches_per_epoch):
+    def resume_from_checkpoint(self, batches_per_epoch, checkpoint=None):
+        is_zero = self.train_config.zero_stage > 0
         global_step, epoch, resume_batch_offset, ema, self._resume_rng = (
             self.checkpoints.resume(
-                self.accelerator.unwrap_model(self.model),
+                _unwrap_training_model(self.model, deepspeed=is_zero),
                 self.optimizer,
                 self.scheduler,
                 batches_per_epoch,
+                checkpoint,
+                deepspeed_engine=self.model if is_zero else None,
             )
         )
         return global_step, epoch, resume_batch_offset, ema
@@ -383,16 +435,18 @@ class BaseEngine:
             train_batch_sampler,
         )
 
-    def _initialize_main_process(self, unwrapped_model, global_step, ema_state):
+    def _initialize_main_process(
+        self, unwrapped_model, global_step, ema_state, ema_device
+    ):
         train_config = self.train_config
-        if train_config.use_ema:
+        if ema_device is not None:
             self.ema = ParamEMA(
                 unwrapped_model,
                 train_config.ema_decay,
                 train_config.ema_update_every_steps,
                 train_config.ema_update_after_step,
                 train_config.ema_power,
-                train_config.ema_device,
+                ema_device,
             )
             if ema_state is not None:
                 self.ema.load_state_dict(ema_state, global_step)
@@ -410,13 +464,27 @@ class BaseEngine:
 
     def fit(self):
         accelerator, train_config = self.accelerator, self.train_config
+        is_zero = accelerator.distributed_type == DistributedType.DEEPSPEED
+        if is_zero != (train_config.zero_stage > 0):
+            raise ValueError(
+                "zero_stage の設定と Accelerator の DeepSpeed 設定が一致しません"
+            )
+        if is_zero:
+            config = accelerator.state.deepspeed_plugin.deepspeed_config
+            if config["zero_optimization"]["stage"] != train_config.zero_stage:
+                raise ValueError("zero_stage が DeepSpeed の stage 設定と一致しません")
+            if accelerator.device.type != "cuda" or accelerator.num_processes < 2:
+                raise ValueError("ZeRO には学習用 CUDA GPU が 2 枚以上必要です")
+            if train_config.find_unused_parameters and accelerator.is_main_process:
+                logger.warning("ZeRO では find_unused_parameters は無視されます")
         if accelerator.distributed_type not in (
             DistributedType.NO,
             DistributedType.MULTI_CPU,
             DistributedType.MULTI_GPU,
+            DistributedType.DEEPSPEED,
         ):
             raise ValueError(
-                f"Unsupported distributed type {accelerator.distributed_type}: BaseEngine expects DDP or a single process"
+                f"未対応の分散方式 {accelerator.distributed_type}: 単一プロセス / DDP / ZeRO に対応しています"
             )
         grad_accum_steps = train_config.gradient_accumulation_steps
         if accelerator.gradient_accumulation_steps != grad_accum_steps:
@@ -430,14 +498,37 @@ class BaseEngine:
         # Setup (including lazy imports in writers/optimizers) must not perturb the
         # training RNG or make an uninterrupted run differ from a resumed one.
         initial_rng = get_rng_state(accelerator.device)
-        unwrapped_model = accelerator.unwrap_model(self.model)
+        unwrapped_model = _unwrap_training_model(self.model)
+        ema_device = resolve_ema_device(train_config, unwrapped_model, accelerator)
+        checkpoint = None
+        lora_enabled = getattr(unwrapped_model, "lora_enabled", False)
+        if lora_enabled or ema_device is not None:
+            _check_compiled_children(unwrapped_model)
+        if lora_enabled:
+            checkpoint = read_last_checkpoint(self.output_dir)
+            if checkpoint is not None:
+                unwrapped_model.prepare_lora_checkpoint(
+                    checkpoint, require_base=not train_config.save_full_state_dict
+                )
+            adapter_keys = unwrapped_model.lora_adapter_keys()
+            trainable_keys = {
+                name
+                for name, p in unwrapped_model.named_parameters()
+                if p.requires_grad
+            }
+            if not adapter_keys or trainable_keys != adapter_keys:
+                raise RuntimeError(
+                    "Install LoRA before training and freeze all base parameters"
+                )
+            if not train_config.save_full_state_dict and not unwrapped_model.lora_base:
+                raise RuntimeError("Compact LoRA checkpoints require a verified base")
         trainable_params = [p for p in unwrapped_model.parameters() if p.requires_grad]
         if not trainable_params:
             raise RuntimeError("requires_grad=True のパラメータがありません")
         get_optimizer_groups = getattr(unwrapped_model, "get_optimizer_groups", None)
         optimizer = self.build_optimizer(
             get_optimizer_groups(train_config)
-            if callable(get_optimizer_groups)
+            if callable(get_optimizer_groups) and not lora_enabled
             else trainable_params
         )
         base_dataloader, train_dataloader, train_batch_sampler = (
@@ -446,7 +537,11 @@ class BaseEngine:
         if self.evaluator is not None and train_config.validate_every_steps:
             self.evaluator.validate_model_interface(unwrapped_model)
         self.model, self.optimizer = accelerator.prepare(self.model, optimizer)
-        unwrapped_model = accelerator.unwrap_model(self.model)
+        unwrapped_model = _unwrap_training_model(self.model, deepspeed=is_zero)
+        if is_zero:
+            broadcast_buffers(unwrapped_model)
+        if lora_enabled or ema_device is not None:
+            _check_compiled_children(unwrapped_model)
         batches_per_epoch = len(train_dataloader)
         total_training_steps = (
             math.ceil(batches_per_epoch / grad_accum_steps)
@@ -455,16 +550,24 @@ class BaseEngine:
         # Don't wrap the scheduler: advance it only after a successful optimizer step.
         self.scheduler = self.build_lr_scheduler(optimizer, total_training_steps)
         global_step, start_epoch, resume_batch_offset, ema_state = (
-            self.resume_from_checkpoint(batches_per_epoch)
+            self.resume_from_checkpoint(batches_per_epoch, checkpoint)
+            if checkpoint is not None
+            else self.resume_from_checkpoint(batches_per_epoch)
         )
+        del checkpoint
         try:
             if accelerator.is_main_process:
-                self._initialize_main_process(unwrapped_model, global_step, ema_state)
+                self._initialize_main_process(
+                    unwrapped_model, global_step, ema_state, ema_device
+                )
+            del ema_state
             self.model.train()
             set_rng_state(
                 self._resume_rng if self._resume_rng is not None else initial_rng,
                 accelerator.device,
             )
+            self._resume_rng = None
+            del initial_rng
             self._run_training_loop(
                 unwrapped_model,
                 trainable_params,
@@ -495,6 +598,7 @@ class BaseEngine:
     ):
         accelerator, train_config = self.accelerator, self.train_config
         grad_accum_steps = train_config.gradient_accumulation_steps
+        zero_engine = self.model if train_config.zero_stage else None
         batches_per_epoch = len(train_dataloader)
         checkpoint_position = (start_epoch, resume_batch_offset, batches_per_epoch)
         metrics = MetricAccumulator(accelerator)
@@ -529,22 +633,34 @@ class BaseEngine:
                 should_log = is_step_due(global_step + 1, train_config.log_every_steps)
                 # Explicit accumulation boundaries avoid a train_dataloader lookahead consuming the
                 # next batch's process RNG before a checkpoint is written.
+                if zero_engine is not None:
+                    zero_engine.set_gradient_accumulation_boundary(
+                        should_step_optimizer
+                    )
                 sync_context = (
                     nullcontext()
-                    if should_step_optimizer
+                    if zero_engine is not None or should_step_optimizer
                     else accelerator.no_sync(self.model)
                 )
+                # ZeRO はエンジンの forward 内で autocast を適用する。
                 with sync_context:
-                    with accelerator.autocast():
+                    autocast = (
+                        nullcontext()
+                        if zero_engine is not None
+                        else accelerator.autocast()
+                    )
+                    with autocast:
                         model_output = self.model(batch)
                     loss = extract_loss(model_output)
                     window_start = batch_idx // grad_accum_steps * grad_accum_steps
                     accumulation_window_size = min(
                         grad_accum_steps, batches_per_epoch - window_start
                     )
-                    accelerator.backward(
-                        loss * (grad_accum_steps / accumulation_window_size)
-                    )
+                    scaled_loss = loss * (grad_accum_steps / accumulation_window_size)
+                    if zero_engine is not None:
+                        zero_engine.backward(scaled_loss)
+                    else:
+                        accelerator.backward(scaled_loss)
                 if should_log:
                     metrics.update(
                         model_output,
@@ -557,18 +673,26 @@ class BaseEngine:
                     if is_last_batch
                     else (epoch, batch_idx + 1, batches_per_epoch)
                 )
-                if train_config.max_grad_norm > 0:
-                    accelerator.clip_grad_norm_(
-                        trainable_params, train_config.max_grad_norm
-                    )
-                self.optimizer.step()
-                self.optimizer.zero_grad(set_to_none=True)
-                if accelerator.optimizer_step_was_skipped:
+                if zero_engine is not None:
+                    zero_engine.step()
+                    step_was_skipped = not zero_engine.was_step_applied()
+                else:
+                    if train_config.max_grad_norm > 0:
+                        accelerator.clip_grad_norm_(
+                            trainable_params, train_config.max_grad_norm
+                        )
+                    self.optimizer.step()
+                    self.optimizer.zero_grad(set_to_none=True)
+                    step_was_skipped = accelerator.optimizer_step_was_skipped
+                if step_was_skipped:
                     metrics.reset()
                     if accelerator.is_main_process:
-                        logger.warning(
-                            "混合精度の scaler がこのパラメータ更新をスキップしました"
-                        )
+                        if zero_engine is not None:
+                            logger.warning("ZeRO のパラメータ更新がスキップされました")
+                        else:
+                            logger.warning(
+                                "混合精度の scaler がこのパラメータ更新をスキップしました"
+                            )
                     continue
                 self.scheduler.step()
                 global_step += 1

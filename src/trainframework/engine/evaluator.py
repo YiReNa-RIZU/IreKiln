@@ -4,11 +4,13 @@ import itertools
 from dataclasses import dataclass
 
 import torch
+from accelerate import DistributedType
 from accelerate.utils import send_to_device
 from torch.nn.parallel import DistributedDataParallel
 
 from .checkpoint import get_rng_state, seed_random_generators, set_rng_state
 from .metrics import MetricAccumulator, extract_loss, resolve_metric_weight
+from .zero import broadcast_buffers, training_autocast
 
 
 class ValidationBatchSampler:
@@ -93,7 +95,9 @@ class Evaluator:
             model.eval()
             # The unwrapped forward does not do DDP's buffer broadcast. Sync once,
             # before rank iteration counts may diverge, to evaluate a common model.
-            if isinstance(model, DistributedDataParallel) and model.broadcast_buffers:
+            if accelerator.distributed_type == DistributedType.DEEPSPEED:
+                broadcast_buffers(unwrapped_model)
+            elif isinstance(model, DistributedDataParallel) and model.broadcast_buffers:
                 for name, buffer in unwrapped_model.named_buffers():
                     if name not in model.parameters_to_ignore:
                         torch.distributed.broadcast(
@@ -125,7 +129,7 @@ class Evaluator:
                     accelerator.process_index,
                     accelerator.num_processes,
                 )
-                with accelerator.autocast():
+                with training_autocast(accelerator):
                     output = self._compute_validation_output(
                         unwrapped_model, batch, context
                     )
@@ -142,7 +146,7 @@ class Evaluator:
                 ):
                     validation_metrics.update({f"loss_t{t:g}": 0.0 for t in self.times})
             if first_validation_batch is not None:
-                with accelerator.autocast():
+                with training_autocast(accelerator):
                     self.save_samples(
                         generate_validation_samples(first_validation_batch), step
                     )
